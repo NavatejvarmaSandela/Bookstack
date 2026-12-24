@@ -1,0 +1,99 @@
+name: BookStack CD
+
+on:
+  workflow_dispatch:
+
+  workflow_run:
+    workflows: ["BookStack CI"]
+    types:
+      - completed
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bookstack-deployment
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    name: BookStack AWS Deployment
+
+    if: >-
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == 'refs/heads/main') ||
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.event == 'push' &&
+       github.event.workflow_run.head_branch == 'main')
+
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Configure SSH
+        env:
+          AWS_SSH_KEY: ${{ secrets.AWS_SSH_KEY }}
+          AWS_KNOWN_HOSTS: ${{ secrets.AWS_KNOWN_HOSTS }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$AWS_SSH_KEY" > ~/.ssh/deploy_key
+          chmod 600 ~/.ssh/deploy_key
+
+          printf '%s\n' "$AWS_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Verify AWS connection
+        env:
+          AWS_HOST: ${{ secrets.AWS_HOST }}
+          AWS_USERNAME: ${{ secrets.AWS_USERNAME }}
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o BatchMode=yes \
+            -o ConnectTimeout=20 \
+            "$AWS_USERNAME@$AWS_HOST" \
+            'hostname && whoami && docker --version && docker compose version'
+
+      - name: Verify deployment prerequisites
+        env:
+          AWS_HOST: ${{ secrets.AWS_HOST }}
+          AWS_USERNAME: ${{ secrets.AWS_USERNAME }}
+        run: |
+          ssh -i ~/.ssh/deploy_key \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o BatchMode=yes \
+            "$AWS_USERNAME@$AWS_HOST" bash -s <<'EOF'
+
+          set -euo pipefail
+
+          echo "Checking server storage"
+          df -h /
+
+          echo "Checking server memory"
+          free -h
+
+          echo "Checking running containers"
+          docker ps
+
+          echo "Checking BookStack port"
+
+          if ss -ltn | grep -q ':8081 '; then
+            echo "Port 8081 is already occupied"
+          else
+            echo "Port 8081 is available"
+          fi
+
+          echo "AWS deployment prerequisites verified"
+
+          EOF
+
+      - name: Clean up SSH credentials
+        if: always()
+        run: rm -f ~/.ssh/deploy_key ~/.ssh/known_hosts
